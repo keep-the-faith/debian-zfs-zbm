@@ -1,6 +1,6 @@
 # Debian 13 on ZFS with ZFSBootMenu
 
-Version 1.0.0. See the [changelog](CHANGELOG.md).
+Version 1.1.0. See the [changelog](CHANGELOG.md).
 
 `install-zfs-zbm.sh` installs Debian 13 (trixie) with its root filesystem on ZFS, booted by [ZFSBootMenu](https://docs.zfsbootmenu.org/).
 You run it from a Debian live system with a single `curl | sh` command.
@@ -97,6 +97,8 @@ The script asks every question up front, before it touches any disk. It then sho
 | Root password | — | Entered twice |
 | Sudo user | none | Optional, with its own password |
 | SSH server | `y` | The host key fingerprints are shown at the end |
+| SSH access in ZFSBootMenu | `n` | Remote unlock, see [below](#ssh-access-in-zfsbootmenu). `n` installs the official ZFSBootMenu image. |
+| Port, authorized keys | `222` / — | Only asked for SSH access in ZFSBootMenu |
 
 ## What it does
 
@@ -121,7 +123,7 @@ The script asks every question up front, before it touches any disk. It then sho
    - kernel, `zfs-initramfs`, ZFS services
    - network with systemd-networkd and systemd-resolved: DHCP on all wired interfaces, or a static IPv4 address on one interface (`/etc/systemd/network/20-wired.network`)
    - optional sudo user and OpenSSH server
-7. **ZFSBootMenu**: the official EFI image from `get.zfsbootmenu.org` is copied to the ESP, with a backup copy, and UEFI boot entries are created with `efibootmgr`. It is also copied to the default path `EFI/BOOT/BOOTX64.EFI`, which the firmware uses if these entries are lost.
+7. **ZFSBootMenu**: the official EFI image from `get.zfsbootmenu.org` is copied to the ESP, with a backup copy, and UEFI boot entries are created with `efibootmgr`. It is also copied to the default path `EFI/BOOT/BOOTX64.EFI`, which the firmware uses if these entries are lost. With SSH access, the main entry and the default path use an image built locally instead.
 8. **Passwords** are passed to `chpasswd` through stdin and never written to disk.
 9. **Finalization**: a recursive snapshot `zroot@install` is taken, everything is unmounted, the pool is exported, and the script offers to reboot.
 
@@ -131,6 +133,79 @@ When encryption is enabled:
 
 - the passphrase is stored in `/etc/zfs/zroot.key` (mode `000`) inside the encrypted root dataset and in the initramfs (`UMASK=0077`);
 - `org.zfsbootmenu:keysource` is set, so **ZFSBootMenu asks for the passphrase only once** and the kernel then unlocks the pool with the key file.
+
+## SSH access in ZFSBootMenu
+
+This option lets you enter the ZFS passphrase, or repair the system, over the network before Debian boots. It is independent of the SSH server of the installed system.
+
+The official ZFSBootMenu image has no SSH server, so the script builds one during the installation with `generate-zbm`, dracut, [dracut-crypt-ssh](https://github.com/dracut-crypt-ssh/dracut-crypt-ssh) and dropbear. The official image stays available as the "Backup" boot entry, without SSH. If the build fails, the installation continues with the official image only and a warning is shown at the end.
+
+The script asks for:
+
+- the **port** (default `222`). Avoid port 22: ZFSBootMenu and Debian have different host keys, so SSH clients would report a changed host key;
+- the **authorized keys**: paste one public key, or give an `https://` URL such as `https://github.com/<user>.keys`. Passwords are never accepted. The keys are not added to any account of the installed system.
+
+ZFSBootMenu uses the network settings chosen for the installed system: DHCP or the static address. With DHCP, reserve an address on your DHCP server to know where to connect.
+
+### Connecting
+
+```sh
+ssh -p 222 root@192.168.1.100
+zfsbootmenu
+```
+
+Enter the passphrase, then press Enter in the menu to boot Debian. The SSH session ends when Debian starts.
+
+If the connection drops while the menu is open, `zfsbootmenu` keeps waiting for the previous instance the next time. Remove its lock first:
+
+```sh
+rm /zfsbootmenu/active
+zfsbootmenu
+```
+
+Without encryption, ZFSBootMenu boots Debian by itself after 30 seconds: connect and run `zfsbootmenu` before that.
+
+### Changing the authorized keys
+
+The keys are in `/etc/dropbear/root_key`, one public key per line. As root on the installed system:
+
+```sh
+# Replace all the keys (use >> instead of > to add one)
+echo 'ssh-ed25519 AAAA... user@host' > /etc/dropbear/root_key
+
+ssh-keygen -lf /etc/dropbear/root_key   # check the file
+zbm-ssh-update                          # rebuild and install the image
+```
+
+The new keys are used from the next boot. They are embedded in the image, so nothing changes until `zbm-ssh-update` has run.
+
+With `mirror`, check that it prints `Installed on` for both `/boot/efi` and `/boot/efi2`: an ESP that is not mounted keeps the old image, which still accepts the old keys.
+
+### Updating the image
+
+The image is not rebuilt automatically. As root on the installed system, run:
+
+```sh
+zbm-ssh-update
+```
+
+It builds the image, checks it, and installs it on every ESP. Run it after:
+
+- changing the authorized keys (`/etc/dropbear/root_key`), the port (`/etc/zfsbootmenu/dracut.conf.d/dropbear.conf`) or the network settings (`/etc/cmdline.d/dracut-network.conf`). With a static address, the network card is identified by its MAC address: update it if you replace the card;
+- a security update of dropbear, ZFS or the kernel;
+- and **before** running `zpool upgrade`.
+
+A kernel update alone does not require it. To upgrade ZFSBootMenu itself, install the new sources first:
+
+```sh
+curl -fsSL https://get.zfsbootmenu.org/source | tar xz -C /usr/local/src/zfsbootmenu --strip-components=1
+make -C /usr/local/src/zfsbootmenu core dracut
+zbm-ssh-update
+```
+
+### Security
+
+The ESP is not encrypted, so anyone with physical access to the disk can read the host key of ZFSBootMenu, impersonate it and capture the passphrase. This is why its host keys are separate from those of Debian. The ESP is mounted with `umask=0077`, so local users cannot read it. The pool key is never in the image.
 
 ## Mirror layout
 
@@ -150,6 +225,8 @@ for esp in /boot/efi /boot/efi2; do
 done
 ```
 
+With [SSH access in ZFSBootMenu](#ssh-access-in-zfsbootmenu), do not use these commands: they would replace the image with the official one, without SSH. Use `zbm-ssh-update` instead.
+
 Keep `VMLINUZ-BACKUP.EFI` as a known-good version, and only replace it once the new one boots.
 
 ## Configuration constants
@@ -163,6 +240,8 @@ These values are set at the top of the script:
 | `MIRROR` | `http://deb.debian.org/debian` |
 | `MNT` | `/mnt` |
 | `ZBM_URL` | `https://get.zfsbootmenu.org/efi` |
+| `ZBM_SRC_URL`, `ZBM_SRC_SHA256` | ZFSBootMenu 3.1.0 sources, for the image with SSH |
+| `CRYPTSSH_URL`, `CRYPTSSH_SHA256` | `dracut-crypt-ssh` sources, for the image with SSH |
 
 ## Troubleshooting
 

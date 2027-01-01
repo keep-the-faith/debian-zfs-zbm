@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+
+- Optional SSH access in ZFSBootMenu, to unlock the pool remotely (disabled by default). The port and the authorized keys are asked, password logins are not possible, and the host keys are separate from those of Debian. The network settings of the installed system are reused.
+- `zbm-ssh-update` command on the installed system, to rebuild, check and install the ZFSBootMenu image with SSH.
+
 ## [1.0.0] - 2026-12-30
 
 First release.

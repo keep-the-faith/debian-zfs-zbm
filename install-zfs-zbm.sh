@@ -19,7 +19,7 @@
 
 set -eu
 
-VERSION=1.0.0
+VERSION=1.1.0
 
 POOL=zroot
 RELEASE=trixie
@@ -27,6 +27,12 @@ MIRROR=http://deb.debian.org/debian
 MNT=/mnt
 KEYFILE=/etc/zfs/${POOL}.key
 ZBM_URL=https://get.zfsbootmenu.org/efi
+
+# Sources used to build the ZFSBootMenu image with SSH (only if requested)
+ZBM_SRC_URL=https://github.com/zbm-dev/zfsbootmenu/archive/refs/tags/v3.1.0.tar.gz
+ZBM_SRC_SHA256=55aa61ff7450131348dcfe45c2b7ea01bec84b559f0e8e149b3dc8dbd093eaff
+CRYPTSSH_URL=https://github.com/dracut-crypt-ssh/dracut-crypt-ssh/archive/58af66bcd2169d6ed6a3728de7cb1b41979f60a1.tar.gz
+CRYPTSSH_SHA256=2f577b95a98f0acd388dbf70937a9bb29f6a2c4337985e329eff8ae5321d5603
 
 # ----------------------------------------------------------------------------
 #  Helpers
@@ -277,6 +283,81 @@ live_ipv4() {
 	ip -4 -o addr show dev "$1" scope global | awk '$4 !~ /^169\.254\./'
 }
 
+# prefix_to_netmask <prefix>: 24 -> 255.255.255.0
+prefix_to_netmask() {
+	awk -v p="$1" 'BEGIN {
+		for (i = 0; i < 4; i++) {
+			b = p > 8 ? 8 : p; p -= b
+			printf "%s%d", (i ? "." : ""), 256 - 2 ^ (8 - b)
+		}
+	}'
+}
+
+# Reads public keys on stdin, keeps the valid ones: type, key and a sanitized comment
+filter_ssh_keys() {
+	tr -d '\r' | sed -nE 's/^((ssh-(rsa|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com) [A-Za-z0-9+\/]{60,}={0,2})( +([A-Za-z0-9@._+-]+).*| *)$/\1 \7/p' |
+		while IFS= read -r _k; do
+			# Full check when ssh-keygen is available on the live system
+			if ! command -v ssh-keygen >/dev/null 2>&1 ||
+				printf '%s\n' "$_k" | ssh-keygen -lf - >/dev/null 2>&1; then
+				printf '%s\n' "${_k% }"
+			fi
+		done
+}
+
+# Describe public keys, one line each: fingerprint, or type and comment without ssh-keygen
+describe_ssh_keys() {
+	if command -v ssh-keygen >/dev/null 2>&1; then
+		printf '%s\n' "$1" | ssh-keygen -lf -
+	else
+		printf '%s\n' "$1" | awk '{print $1, $3}'
+	fi
+}
+
+# Sets ZBM_SSH (0 or 1), ZBM_SSH_PORT and ZBM_SSH_KEYS
+ask_zbm_ssh() {
+	ZBM_SSH=0; ZBM_SSH_PORT=''; ZBM_SSH_KEYS=''
+	ask_yn "Enable SSH access in ZFSBootMenu (remote unlock)?" n || return 0
+
+	while :; do
+		ZBM_SSH_PORT=$(ask "SSH port in ZFSBootMenu" "222")
+		case $ZBM_SSH_PORT in
+			'' | 0* | *[!0-9]* | ??????*) ;;
+			*) [ "$ZBM_SSH_PORT" -le 65535 ] && break ;;
+		esac
+		printf 'Invalid port: expected a number from 1 to 65535.\n' >/dev/tty
+	done
+	if [ "$ZBM_SSH_PORT" = 22 ]; then
+		warn "ZFSBootMenu and Debian have different host keys: on the same port, SSH clients will report a changed host key."
+	fi
+
+	while :; do
+		_k=$(ask "Authorized public key, or https:// URL (e.g. https://github.com/<user>.keys; empty = no SSH)" "")
+		case $_k in
+			'') return 0 ;;
+			https://*)
+				if command -v curl >/dev/null 2>&1; then
+					ZBM_SSH_KEYS=$(curl -fsSL --max-time 30 -- "$_k" | filter_ssh_keys)
+				else
+					ZBM_SSH_KEYS=$(wget -qO- -T 30 -- "$_k" | filter_ssh_keys)
+				fi
+				;;
+			*) ZBM_SSH_KEYS=$(printf '%s\n' "$_k" | filter_ssh_keys) ;;
+		esac
+		if [ -z "$ZBM_SSH_KEYS" ]; then
+			printf 'No valid public key found.\n' >/dev/tty
+			continue
+		fi
+		printf 'Authorized keys:\n' >/dev/tty
+		describe_ssh_keys "$ZBM_SSH_KEYS" | sed 's/^/  /' >/dev/tty
+		ask_yn "Use these keys?" y && break
+	done
+	ZBM_SSH=1
+	if [ "$NET_MODE" = dhcp ]; then
+		warn "ZFSBootMenu will use DHCP: reserve an address for this machine on the DHCP server to know where to connect."
+	fi
+}
+
 # Sets NET_MODE (dhcp or static) and, for static, NET_IFACE, NET_ADDR, NET_GW and NET_DNS.
 # The defaults come from the network configuration of the live system.
 ask_network() {
@@ -406,6 +487,7 @@ questions() {
 	fi
 
 	if ask_yn "Install the SSH server?" y; then SSH=1; else SSH=0; fi
+	ask_zbm_ssh
 
 	printf '\n%sSummary%s\n' "$C_B" "$C_0" >/dev/tty
 	printf '  Layout      : %s\n' "$LAYOUT" >/dev/tty
@@ -432,6 +514,11 @@ questions() {
 	printf '  Keyboard    : %s %s\n' "$KEYMAP" "$KEYVARIANT" >/dev/tty
 	printf '  User        : %s\n' "${NEW_USER:-(none)}" >/dev/tty
 	printf '  SSH         : %s\n' "$([ "$SSH" = 1 ] && echo yes || echo no)" >/dev/tty
+	if [ "$ZBM_SSH" = 1 ]; then
+		printf '  ZBM SSH     : port %s, %s key(s)\n' "$ZBM_SSH_PORT" "$(printf '%s\n' "$ZBM_SSH_KEYS" | grep -c .)" >/dev/tty
+	else
+		printf '  ZBM SSH     : no\n' >/dev/tty
+	fi
 	printf '\n%sALL DATA ON %s WILL BE DESTROYED.%s\n' "$C_R" "$DISK${DISK2:+ AND $DISK2}" "$C_0" >/dev/tty
 	[ "$(ask "Type YES in uppercase to continue" "")" = YES ] || die "Aborted by user."
 }
@@ -578,6 +665,164 @@ bootstrap() {
 	mount -t efivarfs efivarfs "$MNT/sys/firmware/efi/efivars"
 }
 
+# Kernel command line that brings up the network in ZFSBootMenu (see dracut.cmdline(7)).
+# The interface is matched by MAC address: its name may differ from the one in Debian.
+zbm_net_cmdline() {
+	if [ "$NET_MODE" = static ]; then
+		printf 'ifname=zbm0:%s ip=%s::%s:%s::zbm0:none rd.neednet=1' \
+			"$(cat "/sys/class/net/$NET_IFACE/address")" "${NET_ADDR%/*}" "$NET_GW" "$(prefix_to_netmask "${NET_ADDR#*/}")"
+	else
+		printf 'ip=single-dhcp rd.neednet=1'
+	fi
+}
+
+# ZFSBootMenu with SSH: setup script (run once in the chroot) and zbm-ssh-update (kept on the system)
+write_zbm_ssh_files() {
+	cat >"$MNT/root/zbm-ssh-setup.sh" <<-'SETUP'
+		#!/usr/bin/env sh
+		# shellcheck disable=SC2153 # variables are defined in zbm-install.conf
+		set -eu
+		umask 022
+		. /root/zbm-install.conf
+		export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+		# dracut-core, not dracut: the latter conflicts with initramfs-tools
+		echo 'kexec-tools kexec-tools/load_kexec boolean false' | debconf-set-selections
+		apt-get install -y --no-install-recommends \
+			libsort-versions-perl libboolean-perl libyaml-pp-perl fzf mbuffer kexec-tools \
+			dracut-core dracut-network systemd-boot-efi bsdextrautils binutils cpio zstd make \
+			isc-dhcp-client iputils-arping dropbear-bin openssh-client
+
+		# fetch <url> <sha256> <directory>
+		fetch() {
+			curl -fsSL -o /root/zbm-src.tar.gz "$1"
+			echo "$2  /root/zbm-src.tar.gz" | sha256sum -c -
+			mkdir -p "$3"
+			tar xzf /root/zbm-src.tar.gz -C "$3" --strip-components=1 --no-same-owner
+			rm -f /root/zbm-src.tar.gz
+		}
+		fetch "$ZBM_SRC_URL" "$ZBM_SRC_SHA256" /usr/local/src/zfsbootmenu
+		fetch "$CRYPTSSH_URL" "$CRYPTSSH_SHA256" /usr/local/src/dracut-crypt-ssh
+		make -s -C /usr/local/src/zfsbootmenu core dracut
+
+		# The compiled helpers are not needed by ZFSBootMenu: leave them out
+		MOD=/usr/lib/dracut/modules.d/60crypt-ssh
+		mkdir -p "$MOD"
+		for f in 50-udev-pty.rules dropbear-start.sh dropbear-stop.sh module-setup.sh; do
+			cp "/usr/local/src/dracut-crypt-ssh/modules/60crypt-ssh/$f" "$MOD/$f"
+		done
+		sed -i '/\$moddir"\/helper\//d' "$MOD/module-setup.sh"
+
+		# Dedicated host keys: the image is on the ESP, which is not encrypted
+		mkdir -p -m 700 /etc/dropbear
+		for t in rsa ecdsa ed25519; do
+			ssh-keygen -q -N '' -m PEM -t "$t" -C "zfsbootmenu@$NEW_HOSTNAME" -f "/etc/dropbear/ssh_host_${t}_key"
+		done
+		printf '%s\n' "$ZBM_SSH_KEYS" >/etc/dropbear/root_key
+		chmod 600 /etc/dropbear/root_key
+
+		mkdir -p /etc/cmdline.d
+		echo "$ZBM_NET" >/etc/cmdline.d/dracut-network.conf
+
+		# ZFSBootMenu has no systemd: network-legacy is the only usable network module
+		cat >/etc/zfsbootmenu/dracut.conf.d/dropbear.conf <<EOF
+		add_dracutmodules+=" crypt-ssh network-legacy "
+		omit_dracutmodules+=" systemd-networkd network-manager connman "
+		install_optional_items+=" /etc/cmdline.d/dracut-network.conf "
+		dropbear_rsa_key=/etc/dropbear/ssh_host_rsa_key
+		dropbear_ecdsa_key=/etc/dropbear/ssh_host_ecdsa_key
+		dropbear_ed25519_key=/etc/dropbear/ssh_host_ed25519_key
+		dropbear_acl=/etc/dropbear/root_key
+		dropbear_port=$ZBM_SSH_PORT
+		EOF
+
+		# Not encrypted: nothing blocks the automatic boot, leave time to connect
+		CMDLINE="ro quiet loglevel=0"
+		[ "$ENCRYPT" = 1 ] || CMDLINE="$CMDLINE zbm.timeout=30"
+		# Not named config.yaml: "make core" overwrites that one when ZFSBootMenu is upgraded
+		cat >/etc/zfsbootmenu/config-ssh.yaml <<EOF
+		Global:
+		  ManageImages: true
+		  DracutConfDir: /etc/zfsbootmenu/dracut.conf.d
+		Components:
+		  Enabled: false
+		EFI:
+		  ImageDir: /var/lib/zbm-ssh
+		  Versions: false
+		  Enabled: true
+		Kernel:
+		  CommandLine: $CMDLINE
+		  Prefix: zbm
+		EOF
+
+		/usr/local/sbin/zbm-ssh-update
+	SETUP
+
+	mkdir -p "$MNT/usr/local/sbin"
+	cat >"$MNT/usr/local/sbin/zbm-ssh-update" <<'UPDATE'
+#!/usr/bin/env sh
+# Rebuild the ZFSBootMenu image with SSH access and install it on every mounted ESP.
+# Run it after changing /etc/dropbear, /etc/cmdline.d/dracut-network.conf or
+# /etc/zfsbootmenu, or after upgrading ZFSBootMenu, dropbear or ZFS.
+# The backup image (VMLINUZ-BACKUP.EFI) is never modified.
+#
+# Usage: zbm-ssh-update [kernel version]   (default: latest installed kernel)
+
+set -eu
+umask 077
+
+die() { printf 'zbm-ssh-update: %s\n' "$*" >&2; exit 1; }
+
+DIR=/var/lib/zbm-ssh
+IMG=$DIR/zbm.EFI
+
+[ "$(id -u)" -eq 0 ] || die "must be run as root."
+KVER=${1:-$(linux-version list | linux-version sort | tail -n1)}
+[ -f "/boot/vmlinuz-$KVER" ] || die "kernel not found: $KVER"
+modinfo -k "$KVER" zfs >/dev/null 2>&1 || die "no zfs module for kernel $KVER."
+
+mkdir -p "$DIR"
+rm -f "$IMG"
+echo "Building the image with kernel $KVER (log: $DIR/build.log)"
+if ! generate-zbm --config /etc/zfsbootmenu/config-ssh.yaml --kver "$KVER" >"$DIR/build.log" 2>&1; then
+	tail -n 20 "$DIR/build.log" >&2
+	die "generate-zbm failed."
+fi
+[ -s "$IMG" ] || die "generate-zbm did not create $IMG."
+
+# Never install an incomplete image, nor one that contains the pool key
+lsinitrd "$IMG" >"$DIR/content.txt" 2>/dev/null || die "unable to read $IMG."
+for f in 'sbin/dropbear$' 'bin/ip$' '/zfs\.ko' 'root/\.ssh/authorized_keys$' \
+	'etc/cmdline\.d/dracut-network\.conf$' 'etc/dropbear/dropbear_ed25519_host_key$'; do
+	grep -q "$f" "$DIR/content.txt" || die "missing from the image: $f"
+done
+if grep -q 'etc/zfs/.*\.key$' "$DIR/content.txt"; then
+	die "the image contains a pool key: not installed."
+fi
+
+n=0
+for esp in /boot/efi /boot/efi2; do
+	mountpoint -q "$esp" || continue
+	# BOOTX64.EFI: default path, used by the firmware when the boot entries are lost
+	for f in EFI/ZBM/VMLINUZ.EFI EFI/BOOT/BOOTX64.EFI; do
+		mkdir -p "$esp/${f%/*}"
+		cp "$IMG" "$esp/${f%.EFI}.NEW"
+		sync -f "$esp"
+		cmp -s "$IMG" "$esp/${f%.EFI}.NEW" || die "copy to $esp failed."
+		mv -f "$esp/${f%.EFI}.NEW" "$esp/$f"
+		sync -f "$esp"
+	done
+	echo "Installed on $esp"
+	n=$((n + 1))
+done
+[ "$n" -gt 0 ] || die "no ESP mounted on /boot/efi or /boot/efi2."
+if grep -q ' /boot/efi2 ' /etc/fstab && [ "$n" -lt 2 ]; then
+	echo "zbm-ssh-update: warning: only one of the two ESPs was updated." >&2
+fi
+UPDATE
+	chmod 755 "$MNT/usr/local/sbin/zbm-ssh-update"
+}
+
 write_chroot_files() {
 	{
 		echo "POOL=$(shquote "$POOL")"
@@ -602,7 +847,18 @@ write_chroot_files() {
 		echo "DISK2=$(shquote "$DISK2")"
 		echo "BOOT_DEVICE2=$(shquote "$BOOT_DEVICE2")"
 		echo "ZBM_URL=$(shquote "$ZBM_URL")"
+		echo "ZBM_SSH=$(shquote "$ZBM_SSH")"
+		if [ "$ZBM_SSH" = 1 ]; then
+			echo "ZBM_SSH_PORT=$(shquote "$ZBM_SSH_PORT")"
+			echo "ZBM_SSH_KEYS=$(shquote "$ZBM_SSH_KEYS")"
+			echo "ZBM_NET=$(shquote "$(zbm_net_cmdline)")"
+			echo "ZBM_SRC_URL=$(shquote "$ZBM_SRC_URL")"
+			echo "ZBM_SRC_SHA256=$(shquote "$ZBM_SRC_SHA256")"
+			echo "CRYPTSSH_URL=$(shquote "$CRYPTSSH_URL")"
+			echo "CRYPTSSH_SHA256=$(shquote "$CRYPTSSH_SHA256")"
+		fi
 	} >"$MNT/root/zbm-install.conf"
+	[ "$ZBM_SSH" = 0 ] || write_zbm_ssh_files
 
 	cat >"$MNT/root/zbm-chroot.sh" <<-'CHROOT'
 		#!/usr/bin/env sh
@@ -695,6 +951,8 @@ write_chroot_files() {
 		# Mirror: nofail so the system still boots with a missing disk
 		ESP_OPTS=defaults
 		[ -z "$DISK2" ] || ESP_OPTS=defaults,nofail
+		# The image with SSH contains private host keys: root only
+		[ "$ZBM_SSH" = 0 ] || ESP_OPTS="$ESP_OPTS,umask=0077"
 
 		# setup_esp <device> <mountpoint>: format, add to fstab, install ZBM
 		setup_esp() {
@@ -732,6 +990,16 @@ write_chroot_files() {
 			add_boot_entries "$DISK" "ZFSBootMenu"
 		fi
 		efibootmgr
+
+		# The official image is already in place: a failure here must not stop the installation
+		if [ "$ZBM_SSH" = 1 ]; then
+			echo "==> ZFSBootMenu image with SSH access"
+			if sh /root/zbm-ssh-setup.sh; then
+				touch /root/zbm-ssh.ok
+			else
+				echo "WARNING: ZFSBootMenu image with SSH not installed, keeping the official image" >&2
+			fi
+		fi
 
 		echo "==> Users / services"
 		if [ -n "$NEW_USER" ]; then
@@ -782,7 +1050,17 @@ configure_system() {
 	if [ -n "$NEW_USER" ]; then
 		printf '%s:%s\n' "$NEW_USER" "$USER_PW" | chroot "$MNT" chpasswd
 	fi
-	rm -f "$MNT/root/zbm-chroot.sh" "$MNT/root/zbm-install.conf"
+
+	# Host key fingerprint of ZFSBootMenu; ZBM_SSH=failed if the image could not be built
+	ZBM_FP=''
+	if [ "$ZBM_SSH" = 1 ]; then
+		if [ -f "$MNT/root/zbm-ssh.ok" ]; then
+			ZBM_FP=$(chroot "$MNT" ssh-keygen -lf /etc/dropbear/ssh_host_ed25519_key.pub)
+		else
+			ZBM_SSH=failed
+		fi
+	fi
+	rm -f "$MNT/root/zbm-chroot.sh" "$MNT/root/zbm-install.conf" "$MNT/root/zbm-ssh-setup.sh" "$MNT/root/zbm-ssh.ok"
 
 	# SSH host key fingerprints (keys are generated by the openssh-server postinst)
 	SSH_FP=''
@@ -824,6 +1102,14 @@ finish() {
 		info "SSH host key fingerprints of $NEW_HOSTNAME:"
 		printf '%s' "$SSH_FP" | while IFS= read -r _l; do info "  $_l"; done
 	fi
+	case $ZBM_SSH in
+		1)
+			_host=${NET_ADDR%/*}
+			info "ZFSBootMenu over SSH: ssh -p $ZBM_SSH_PORT root@${_host:-<address>}, then run: zfsbootmenu"
+			info "  Host key: $ZBM_FP"
+			;;
+		failed) warn "ZFSBootMenu has NO SSH access: building the image failed (see the messages above). The official image is installed." ;;
+	esac
 	[ "$SSH" = 1 ] && [ -z "$NEW_USER" ] && warn "SSH: root password login is refused by default."
 	if ask_yn "Reboot now?" y; then
 		reboot
